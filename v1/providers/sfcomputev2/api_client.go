@@ -6,21 +6,29 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/brevdev/cloud/internal/errors"
 )
 
 const (
 	defaultAPIURL = "https://api.sfcompute.com"
 	brevAPIPath   = "/integrations/brev/v1"
+
+	sshRateLimitRetries = 2
 )
 
 type apiClient struct {
 	apiKey     string
 	baseURL    string
 	httpClient *http.Client
+
+	// SF Compute's rate-limit responses ask callers to retry after one second.
+	rateLimitRetryDelay time.Duration
 }
 
 type createInstanceRequest struct {
@@ -103,11 +111,39 @@ func (e *apiError) Error() string {
 	return fmt.Sprintf("SFCompute API request failed: status %d: %s", e.statusCode, e.body)
 }
 
+func hasStatusCode(err error, statusCode int) bool {
+	var responseErr *apiError
+	return errors.As(err, &responseErr) && responseErr.statusCode == statusCode
+}
+
+func isServerError(err error) bool {
+	var responseErr *apiError
+	return errors.As(err, &responseErr) &&
+		responseErr.statusCode >= http.StatusInternalServerError &&
+		responseErr.statusCode < 600
+}
+
+// isUninformativeError reports errors that say nothing about the instance a request was for.
+func isUninformativeError(err error) bool {
+	if hasStatusCode(err, http.StatusTooManyRequests) ||
+		hasStatusCode(err, http.StatusUnauthorized) ||
+		hasStatusCode(err, http.StatusForbidden) ||
+		isServerError(err) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded)
+}
+
 func newAPIClient(apiKey string) *apiClient {
 	return &apiClient{
-		apiKey:     apiKey,
-		baseURL:    defaultAPIURL,
-		httpClient: &http.Client{Timeout: 60 * time.Second},
+		apiKey:              apiKey,
+		baseURL:             defaultAPIURL,
+		httpClient:          &http.Client{Timeout: 60 * time.Second},
+		rateLimitRetryDelay: time.Second,
 	}
 }
 
@@ -158,11 +194,24 @@ func (c *apiClient) terminateInstance(ctx context.Context, id string) error {
 }
 
 func (c *apiClient) getSSHInfo(ctx context.Context, id string) (*instanceSSHInfo, error) {
-	var response instanceSSHInfo
-	if err := c.do(ctx, http.MethodGet, "/instances/"+url.PathEscape(id)+"/ssh", nil, nil, &response); err != nil {
-		return nil, err
+	for attempt := 0; ; attempt++ {
+		var response instanceSSHInfo
+		err := c.do(ctx, http.MethodGet, "/instances/"+url.PathEscape(id)+"/ssh", nil, nil, &response)
+		if err == nil {
+			return &response, nil
+		}
+		if attempt == sshRateLimitRetries || !hasStatusCode(err, http.StatusTooManyRequests) {
+			return nil, err
+		}
+
+		timer := time.NewTimer(c.rateLimitRetryDelay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
 	}
-	return &response, nil
 }
 
 func (c *apiClient) getPool(ctx context.Context, id string) (*poolResponse, error) {

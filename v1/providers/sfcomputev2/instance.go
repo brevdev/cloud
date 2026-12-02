@@ -161,6 +161,15 @@ func (c *SFCClientV2) ListInstances(ctx context.Context, args v1.ListInstancesAr
 
 		sshInfo, err := c.getSSHInfo(ctx, &inst)
 		if err != nil {
+			// Callers treat a missing instance as terminated, so an uninformative error fails the whole list.
+			if isUninformativeError(err) {
+				c.logger.Warn(ctx, "sfcv2: ListInstances failing list due to SSH error",
+					v1.LogField("instanceID", inst.ID),
+					v1.LogField("error", err.Error()),
+				)
+				waitOrDone(ctx, c.failedListDelay)
+				return nil, errors.WrapAndTrace(fmt.Errorf("get SSH details for instance %s: %w", inst.ID, err))
+			}
 			c.logger.Error(ctx, err,
 				v1.LogField("msg", "sfcv2: ListInstances skipping instance due to SSH error"),
 				v1.LogField("instanceID", inst.ID),
@@ -170,11 +179,7 @@ func (c *SFCClientV2) ListInstances(ctx context.Context, args v1.ListInstancesAr
 
 		brevInst, err := c.sfcInstanceToBrevInstance(&inst, sshInfo)
 		if err != nil {
-			c.logger.Error(ctx, err,
-				v1.LogField("msg", "sfcv2: ListInstances skipping instance due to conversion error"),
-				v1.LogField("instanceID", inst.ID),
-			)
-			continue
+			return nil, errors.WrapAndTrace(fmt.Errorf("convert instance %s: %w", inst.ID, err))
 		}
 		instances = append(instances, *brevInst)
 	}
@@ -232,6 +237,18 @@ func (c *SFCClientV2) getSSHInfo(ctx context.Context, inst *instanceResponse) (*
 	}
 
 	return resp, nil
+}
+
+func waitOrDone(ctx context.Context, d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+	case <-timer.C:
+	}
 }
 
 func isSSHDetailsPending(err error, createdAt int64, now time.Time) bool {

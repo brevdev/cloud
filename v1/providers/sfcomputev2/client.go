@@ -2,6 +2,7 @@ package v2
 
 import (
 	"context"
+	"time"
 
 	v1 "github.com/brevdev/cloud/v1"
 )
@@ -51,6 +52,9 @@ type SFCClientV2 struct {
 	location     string
 	client       *apiClient
 	logger       v1.Logger
+
+	// dev-plane retries a failed list within 0.5 s, so ListInstances waits this long before failing.
+	failedListDelay time.Duration
 }
 
 var _ v1.CloudClient = &SFCClientV2{}
@@ -72,6 +76,7 @@ func (c *SFCCredentialV2) MakeClientWithOptions(_ context.Context, location stri
 		client:       newAPIClient(c.APIKey),
 		logger:       &v1.NoopLogger{},
 	}
+	sfcClient.failedListDelay = sfcClient.GetInstancePollTime()
 
 	for _, opt := range opts {
 		opt(sfcClient)
