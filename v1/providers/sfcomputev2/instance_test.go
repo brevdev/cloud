@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -13,7 +15,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const sshDetailsNotAvailableBody = `{"error":{"type":"not_found","message":"SSH details not currently available"}}`
+const (
+	sshDetailsNotAvailableBody = `{"error":{"type":"not_found","message":"SSH details not currently available"}}`
+	rateLimitedBody            = `{"error":{"type":"rate_limited","message":"Too many requests. Retry after 1 seconds."}}`
+)
 
 func TestNormalizeTerminateInstanceErrorTreatsNotFoundAsAlreadyGone(t *testing.T) {
 	t.Parallel()
@@ -126,6 +131,204 @@ func TestListInstancesKeepsNewInstanceWithoutSSHDetailsAsPending(t *testing.T) {
 	require.NotContains(t, byID, v1.CloudProviderInstanceID("inst_old"))
 }
 
+func TestListInstancesFailsInsteadOfDroppingInstanceOnUninformativeSSHError(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		respond func(t *testing.T, writer http.ResponseWriter)
+	}{
+		{name: "rate limited", respond: respondWithStatus(http.StatusTooManyRequests)},
+		{name: "rejected credentials", respond: respondWithStatus(http.StatusUnauthorized)},
+		{name: "server error", respond: respondWithStatus(http.StatusInternalServerError)},
+		{name: "service unavailable", respond: respondWithStatus(http.StatusServiceUnavailable)},
+		{name: "connection dropped", respond: func(t *testing.T, writer http.ResponseWriter) {
+			hijacker, ok := writer.(http.Hijacker)
+			require.True(t, ok)
+			conn, _, err := hijacker.Hijack()
+			require.NoError(t, err)
+			require.NoError(t, conn.Close())
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			client := newTestSFCClient(newFailingSSHServer(t, tt.respond).URL)
+			client.client.rateLimitRetryDelay = 0
+
+			instances, err := client.ListInstances(context.Background(), v1.ListInstancesArgs{})
+			require.ErrorContains(t, err, "inst_failing")
+			require.Nil(t, instances)
+		})
+	}
+}
+
+func TestListInstancesFailsWhenRequestIsCanceledPartWayThroughList(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	var sshCalls atomic.Int32
+	old := time.Now().Add(-2 * sshDetailsPendingWindow).Unix()
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		switch request.URL.Path {
+		case brevAPIPath + "/instances":
+			writeJSON(t, writer, listInstancesResponse{Data: []instanceResponse{
+				{ID: "inst_ready", Status: instanceStatusRunning, CreatedAt: old},
+				{ID: "inst_canceled", Status: instanceStatusRunning, CreatedAt: old},
+			}})
+		case brevAPIPath + "/instances/inst_ready/ssh":
+			sshCalls.Add(1)
+			writeJSON(t, writer, instanceSSHInfo{Hostname: "192.0.2.1", Port: 22})
+		case brevAPIPath + "/instances/inst_canceled/ssh":
+			sshCalls.Add(1)
+			cancel()
+			select {
+			case <-request.Context().Done():
+			case <-time.After(5 * time.Second):
+			}
+		default:
+			http.NotFound(writer, request)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	client := newTestSFCClient(server.URL)
+	client.failedListDelay = time.Minute
+
+	start := time.Now()
+	instances, err := client.ListInstances(ctx, v1.ListInstancesArgs{})
+	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorContains(t, err, "inst_canceled")
+	require.Nil(t, instances)
+	require.Equal(t, int32(2), sshCalls.Load())
+	require.Less(t, time.Since(start), 10*time.Second)
+}
+
+func TestMakeClientWaitsOnePollIntervalBeforeFailingList(t *testing.T) {
+	t.Parallel()
+
+	cloudClient, err := NewSFCCredentialV2("cloud-cred", "api-key", "account", "workspace").MakeClient(context.Background(), "")
+	require.NoError(t, err)
+	client, ok := cloudClient.(*SFCClientV2)
+	require.True(t, ok)
+	require.Equal(t, client.GetInstancePollTime(), client.failedListDelay)
+}
+
+func TestListInstancesLogsWarnBeforeFailingList(t *testing.T) {
+	t.Parallel()
+
+	logger := &recordingLogger{}
+	client := newTestSFCClient(newFailingSSHServer(t, respondWithStatus(http.StatusServiceUnavailable)).URL)
+	client.logger = logger
+
+	_, err := client.ListInstances(context.Background(), v1.ListInstancesArgs{})
+	require.Error(t, err)
+	require.Len(t, logger.warns, 1)
+	require.Equal(t, "sfcv2: ListInstances failing list due to SSH error", logger.warns[0].msg)
+	require.Equal(t, "inst_failing", logger.warns[0].fields["instanceID"])
+	require.Contains(t, logger.warns[0].fields["error"], "status 503")
+}
+
+func TestListInstancesWaitsBeforeFailingList(t *testing.T) {
+	t.Parallel()
+
+	client := newTestSFCClient(newFailingSSHServer(t, respondWithStatus(http.StatusInternalServerError)).URL)
+	client.failedListDelay = 100 * time.Millisecond
+
+	start := time.Now()
+	instances, err := client.ListInstances(context.Background(), v1.ListInstancesArgs{})
+	require.ErrorContains(t, err, "inst_failing")
+	require.Nil(t, instances)
+	require.GreaterOrEqual(t, time.Since(start), 100*time.Millisecond)
+}
+
+func TestListInstancesDropsInstanceOnOtherSSHErrors(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		respond func(t *testing.T, writer http.ResponseWriter)
+	}{
+		{name: "bad request", respond: respondWithStatus(http.StatusBadRequest)},
+		{name: "bad JSON", respond: func(_ *testing.T, writer http.ResponseWriter) {
+			_, _ = writer.Write([]byte("not json"))
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			client := newTestSFCClient(newFailingSSHServer(t, tt.respond).URL)
+
+			instances, err := client.ListInstances(context.Background(), v1.ListInstancesArgs{})
+			require.NoError(t, err)
+			require.Len(t, instances, 1)
+			require.Equal(t, v1.CloudProviderInstanceID("inst_ready"), instances[0].CloudID)
+		})
+	}
+}
+
+func TestListInstancesFailsOnConversionError(t *testing.T) {
+	original := h100InstanceTypeMetadata
+	t.Cleanup(func() {
+		h100InstanceTypeMetadata = original
+	})
+	h100InstanceTypeMetadata.diskBytes = v1.NewBytes(math.MaxInt64, v1.Exabyte)
+
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		switch request.URL.Path {
+		case brevAPIPath + "/instances":
+			writeJSON(t, writer, listInstancesResponse{Data: []instanceResponse{
+				{ID: "inst_ready", Status: instanceStatusRunning, CreatedAt: time.Now().Add(-2 * sshDetailsPendingWindow).Unix()},
+			}})
+		case brevAPIPath + "/instances/inst_ready/ssh":
+			writeJSON(t, writer, instanceSSHInfo{Hostname: "192.0.2.1", Port: 22})
+		default:
+			http.NotFound(writer, request)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	instances, err := newTestSFCClient(server.URL).ListInstances(context.Background(), v1.ListInstancesArgs{})
+	require.ErrorContains(t, err, "convert instance inst_ready")
+	require.Nil(t, instances)
+}
+
+func TestListInstancesKeepsRunningInstanceAfterRateLimitedSSHLookup(t *testing.T) {
+	t.Parallel()
+
+	var sshCalls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		switch request.URL.Path {
+		case brevAPIPath + "/instances":
+			writeJSON(t, writer, listInstancesResponse{Data: []instanceResponse{
+				{ID: "inst_running", Status: instanceStatusRunning, CreatedAt: time.Now().Add(-2 * sshDetailsPendingWindow).Unix()},
+			}})
+		case brevAPIPath + "/instances/inst_running/ssh":
+			if sshCalls.Add(1) == 1 {
+				http.Error(writer, rateLimitedBody, http.StatusTooManyRequests)
+				return
+			}
+			writeJSON(t, writer, instanceSSHInfo{Hostname: "192.0.2.1", Port: 22})
+		default:
+			http.NotFound(writer, request)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	client := newTestSFCClient(server.URL)
+	client.client.rateLimitRetryDelay = 0
+
+	instances, err := client.ListInstances(context.Background(), v1.ListInstancesArgs{})
+	require.NoError(t, err)
+	require.Len(t, instances, 1)
+	require.Equal(t, v1.LifecycleStatusRunning, instances[0].Status.LifecycleStatus)
+	require.Equal(t, "192.0.2.1", instances[0].PublicIP)
+	require.Equal(t, int32(2), sshCalls.Load())
+}
+
 func TestGetInstanceReportsNewInstanceWithoutSSHDetailsAsPending(t *testing.T) {
 	t.Parallel()
 
@@ -142,6 +345,51 @@ func TestGetInstanceReportsNewInstanceWithoutSSHDetailsAsPending(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, v1.LifecycleStatusPending, instance.Status.LifecycleStatus)
 	require.Empty(t, instance.PublicIP)
+}
+
+func newFailingSSHServer(t *testing.T, respond func(t *testing.T, writer http.ResponseWriter)) *httptest.Server {
+	t.Helper()
+
+	old := time.Now().Add(-2 * sshDetailsPendingWindow).Unix()
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		switch request.URL.Path {
+		case brevAPIPath + "/instances":
+			writeJSON(t, writer, listInstancesResponse{Data: []instanceResponse{
+				{ID: "inst_ready", Status: instanceStatusRunning, CreatedAt: old},
+				{ID: "inst_failing", Status: instanceStatusRunning, CreatedAt: old},
+			}})
+		case brevAPIPath + "/instances/inst_ready/ssh":
+			writeJSON(t, writer, instanceSSHInfo{Hostname: "192.0.2.1", Port: 22})
+		default:
+			respond(t, writer)
+		}
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+func respondWithStatus(status int) func(*testing.T, http.ResponseWriter) {
+	return func(_ *testing.T, writer http.ResponseWriter) {
+		http.Error(writer, http.StatusText(status), status)
+	}
+}
+
+type recordedLog struct {
+	msg    string
+	fields map[string]any
+}
+
+type recordingLogger struct {
+	v1.NoopLogger
+	warns []recordedLog
+}
+
+func (l *recordingLogger) Warn(_ context.Context, msg string, fields ...v1.Field) {
+	entry := recordedLog{msg: msg, fields: make(map[string]any, len(fields))}
+	for _, field := range fields {
+		entry.fields[field.Key] = field.Value
+	}
+	l.warns = append(l.warns, entry)
 }
 
 func newTestSFCClient(baseURL string) *SFCClientV2 {
