@@ -15,7 +15,7 @@ import (
 	"fmt"
 )
 
-// PlatformEnum * `air` - NVIDIA Air * `flight_deck` - Flight Deck * `kvm_bastion` - KVM Bastion * `lp-vmware-platform` - lp-vmware-platform * `minimal` - minimal * `openshift` - OpenShift * `proxmox` - Proxmox * `vsphere` - vSphere * `vsphere_horizon` - VMware Horizon * `vsphere7` - vSphere 7 * `vsphere8` - vSphere 8
+// PlatformEnum * `air` - NVIDIA Air * `flight_deck` - Flight Deck * `kvm_bastion` - KVM Bastion * `lp-vmware-platform` - lp-vmware-platform * `minimal` - minimal * `openshift` - OpenShift * `proxmox` - Proxmox * `ubuntu` - Ubuntu * `vsphere` - vSphere * `vsphere_horizon` - VMware Horizon * `vsphere7` - vSphere 7 * `vsphere8` - vSphere 8
 type PlatformEnum string
 
 // List of PlatformEnum
@@ -27,6 +27,7 @@ const (
 	PlatformMinimal                PlatformEnum = "minimal"
 	PlatformOpenshift              PlatformEnum = "openshift"
 	PlatformProxmox                PlatformEnum = "proxmox"
+	PlatformUbuntu                 PlatformEnum = "ubuntu"
 	PlatformVsphere                PlatformEnum = "vsphere"
 	PlatformVsphereHorizon         PlatformEnum = "vsphere_horizon"
 	PlatformVsphere7               PlatformEnum = "vsphere7"
@@ -42,6 +43,7 @@ var AllowedPlatformEnumEnumValues = []PlatformEnum{
 	"minimal",
 	"openshift",
 	"proxmox",
+	"ubuntu",
 	"vsphere",
 	"vsphere_horizon",
 	"vsphere7",
