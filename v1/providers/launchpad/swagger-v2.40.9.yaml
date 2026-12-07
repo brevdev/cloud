@@ -14195,6 +14195,7 @@ components:
       - minimal
       - openshift
       - proxmox
+      - ubuntu
       - vsphere
       - vsphere_horizon
       - vsphere7
@@ -14208,6 +14209,7 @@ components:
         * `minimal` - minimal
         * `openshift` - OpenShift
         * `proxmox` - Proxmox
+        * `ubuntu` - Ubuntu
         * `vsphere` - vSphere
         * `vsphere_horizon` - VMware Horizon
         * `vsphere7` - vSphere 7
