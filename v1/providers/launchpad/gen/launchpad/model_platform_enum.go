@@ -27,6 +27,7 @@ const (
 	PlatformMinimal                PlatformEnum = "minimal"
 	PlatformOpenshift              PlatformEnum = "openshift"
 	PlatformProxmox                PlatformEnum = "proxmox"
+	PlatformUbuntu                 PlatformEnum = "ubuntu"
 	PlatformVsphere                PlatformEnum = "vsphere"
 	PlatformVsphereHorizon         PlatformEnum = "vsphere_horizon"
 	PlatformVsphere7               PlatformEnum = "vsphere7"
@@ -42,6 +43,7 @@ var AllowedPlatformEnumEnumValues = []PlatformEnum{
 	"minimal",
 	"openshift",
 	"proxmox",
+	"ubuntu",
 	"vsphere",
 	"vsphere_horizon",
 	"vsphere7",
