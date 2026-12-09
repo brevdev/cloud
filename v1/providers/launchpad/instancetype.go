@@ -33,7 +33,7 @@ func (c *LaunchpadClient) GetInstanceTypes(ctx context.Context, args v1.GetInsta
 	}
 
 	instanceTypes := []v1.InstanceType{}
-	seen := make(map[v1.InstanceTypeID]struct{})
+	indexByID := make(map[v1.InstanceTypeID]int)
 	for _, launchpadInstanceType := range launchpadInstanceTypes {
 		for region, capacity := range launchpadInstanceType.Capacity {
 			// If capacity is 0, the instance type is not available in the region
@@ -50,10 +50,14 @@ func (c *LaunchpadClient) GetInstanceTypes(ctx context.Context, args v1.GetInsta
 			if !v1.IsSelectedByArgs(*instanceType, args) {
 				continue
 			}
-			if _, exists := seen[instanceType.ID]; exists {
+			if index, exists := indexByID[instanceType.ID]; exists {
+				// Launchpad returns multiple instance type responses when the only difference is their storage offerings. At
+				// provision time, Launchpad picks based on availability. This means that for Brev, we should collapse all storage
+				// offerings for the same fundamental intance type into a single instance type.
+				instanceTypes[index].SupportedStorage = commonLaunchpadStorage(instanceTypes[index].SupportedStorage, instanceType.SupportedStorage)
 				continue
 			}
-			seen[instanceType.ID] = struct{}{}
+			indexByID[instanceType.ID] = len(instanceTypes)
 			instanceTypes = append(instanceTypes, *instanceType)
 		}
 	}
@@ -233,14 +237,32 @@ func launchpadStorageToStorages(launchpadStorage []openapi.InstanceTypeStorage) 
 			SizeBytes: v1.NewBytes(v1.BytesValue(s.SizeGb), v1.Gigabyte),
 			Type:      string(s.Type),
 		}
-		if !slices.ContainsFunc(storage, func(existing v1.Storage) bool {
-			return reflect.DeepEqual(existing, disk)
-		}) {
+		if index := launchpadStorageIndex(storage, disk); index >= 0 {
+			storage[index].Count++
+		} else {
 			storage = append(storage, disk)
 		}
 	}
 	slices.SortStableFunc(storage, compareLaunchpadStorage)
 	return storage
+}
+
+func commonLaunchpadStorage(storage, other []v1.Storage) []v1.Storage {
+	common := storage[:0]
+	for _, disk := range storage {
+		if index := launchpadStorageIndex(other, disk); index >= 0 {
+			disk.Count = min(disk.Count, other[index].Count)
+			common = append(common, disk)
+		}
+	}
+	return common
+}
+
+func launchpadStorageIndex(storage []v1.Storage, disk v1.Storage) int {
+	return slices.IndexFunc(storage, func(existing v1.Storage) bool {
+		existing.Count = disk.Count
+		return reflect.DeepEqual(existing, disk)
+	})
 }
 
 func compareLaunchpadStorage(a, b v1.Storage) int {

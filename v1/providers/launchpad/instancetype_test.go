@@ -53,18 +53,14 @@ func TestGetInstanceTypesDeduplicatesLaunchpadCatalog(t *testing.T) {
 	}
 	larger := smaller
 	larger.Capacity = map[string]int32{"pdx": 1}
-	larger.Storage = []openapi.InstanceTypeStorage{nvme, largerSSD, largerSSD}
-	equivalent := smaller
-	equivalent.Storage = []openapi.InstanceTypeStorage{nvme, ssd}
+	larger.Storage = []openapi.InstanceTypeStorage{nvme, ssd, ssd, ssd, ssd, largerSSD}
+	smaller.Storage = append(smaller.Storage, openapi.InstanceTypeStorage{Type: "ssd", SizeGb: 250})
 
-	for _, tc := range []struct {
-		offers   []openapi.InstanceType
-		pdxSSDGB v1.BytesValue
-	}{
-		{offers: []openapi.InstanceType{larger, equivalent, smaller}, pdxSSDGB: 1000},
-		{offers: []openapi.InstanceType{smaller, equivalent, larger}, pdxSSDGB: 500},
+	for _, offers := range [][]openapi.InstanceType{
+		{larger, smaller},
+		{smaller, larger},
 	} {
-		response, err := json.Marshal(openapi.PaginatedInstanceTypeList{Results: tc.offers})
+		response, err := json.Marshal(openapi.PaginatedInstanceTypeList{Results: offers})
 		require.NoError(t, err)
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
@@ -78,13 +74,17 @@ func TestGetInstanceTypesDeduplicatesLaunchpadCatalog(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, types, 2)
 		for _, it := range types {
-			require.Len(t, it.SupportedStorage, 2)
-			require.Equal(t, "nvme", it.SupportedStorage[0].Type)
-			wantSSDGB := v1.BytesValue(500)
+			groupedSSD := v1.Storage{Type: "ssd", Count: 2, Size: gbToBytes(500), SizeBytes: v1.NewBytes(500, v1.Gigabyte)}
 			if it.Location == "pdx" {
-				wantSSDGB = tc.pdxSSDGB
+				require.Len(t, it.SupportedStorage, 2)
+				require.Equal(t, groupedSSD, it.SupportedStorage[1])
+			} else {
+				require.Equal(t, "iad", it.Location)
+				require.Len(t, it.SupportedStorage, 3)
+				require.Equal(t, groupedSSD, it.SupportedStorage[2])
 			}
-			require.Equal(t, v1.NewBytes(wantSSDGB, v1.Gigabyte), it.SupportedStorage[1].SizeBytes)
+			require.Equal(t, "nvme", it.SupportedStorage[0].Type)
+			require.EqualValues(t, 1, it.SupportedStorage[0].Count)
 		}
 		require.NotEqual(t, types[0].ID, types[1].ID)
 	}
