@@ -2,6 +2,9 @@ package v1
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -33,6 +36,58 @@ func TestGetInstanceTypes(t *testing.T) {
 	}
 
 	t.Logf("instance types: %v", instanceTypes)
+}
+
+func TestGetInstanceTypesDeduplicatesLaunchpadCatalog(t *testing.T) {
+	t.Parallel()
+
+	nvme := openapi.InstanceTypeStorage{Type: "nvme", SizeGb: 100}
+	ssd := openapi.InstanceTypeStorage{Type: "ssd", SizeGb: 500}
+	largerSSD := openapi.InstanceTypeStorage{Type: "ssd", SizeGb: 1000}
+	smaller := openapi.InstanceType{
+		Cloud:      "dmz",
+		Capacity:   map[string]int32{"pdx": 1, "iad": 1},
+		Gpu:        openapi.InstanceTypeGpu{Family: "gh200", Count: 1, InterconnectionType: "sxm"},
+		SystemArch: openapi.SystemArchARM64,
+		Storage:    []openapi.InstanceTypeStorage{ssd, nvme, ssd},
+	}
+	larger := smaller
+	larger.Capacity = map[string]int32{"pdx": 1}
+	larger.Storage = []openapi.InstanceTypeStorage{nvme, largerSSD, largerSSD}
+	equivalent := smaller
+	equivalent.Storage = []openapi.InstanceTypeStorage{nvme, ssd}
+
+	for _, tc := range []struct {
+		offers   []openapi.InstanceType
+		pdxSSDGB v1.BytesValue
+	}{
+		{offers: []openapi.InstanceType{larger, equivalent, smaller}, pdxSSDGB: 1000},
+		{offers: []openapi.InstanceType{smaller, equivalent, larger}, pdxSSDGB: 500},
+	} {
+		response, err := json.Marshal(openapi.PaginatedInstanceTypeList{Results: tc.offers})
+		require.NoError(t, err)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(response)
+		}))
+		t.Cleanup(server.Close)
+		client, err := NewLaunchpadClient(*NewLaunchpadCredential("test", "test", server.URL))
+		require.NoError(t, err)
+
+		types, err := client.GetInstanceTypes(t.Context(), v1.GetInstanceTypeArgs{})
+		require.NoError(t, err)
+		require.Len(t, types, 2)
+		for _, it := range types {
+			require.Len(t, it.SupportedStorage, 2)
+			require.Equal(t, "nvme", it.SupportedStorage[0].Type)
+			wantSSDGB := v1.BytesValue(500)
+			if it.Location == "pdx" {
+				wantSSDGB = tc.pdxSSDGB
+			}
+			require.Equal(t, v1.NewBytes(wantSSDGB, v1.Gigabyte), it.SupportedStorage[1].SizeBytes)
+		}
+		require.NotEqual(t, types[0].ID, types[1].ID)
+	}
 }
 
 func TestInstanceTypeInfo(t *testing.T) {
