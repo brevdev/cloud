@@ -15,10 +15,11 @@ import (
 )
 
 const (
-	UsdCurrentCode = "USD"
-	AllRegions     = "all"
-	rentalTypeSpot = "spot"
-	rentalTypeKey  = "rental_type"
+	UsdCurrentCode         = "USD"
+	AllRegions             = "all"
+	rentalTypeSpot         = "spot"
+	rentalTypeKey          = "rental_type"
+	spotInstanceTypeSuffix = "_spot"
 )
 
 // TODO: We need to apply a filter to specifically limit the integration and api to selected clouds and shade instance types
@@ -170,7 +171,7 @@ func (c *ShadeformClient) getInstanceTypeID(instanceType string, region string) 
 }
 
 func (c *ShadeformClient) getShadeformCloudAndInstanceType(instanceType string) (string, string, error) {
-	shadeformCloud, shadeformInstanceType, found := strings.Cut(instanceType, "_")
+	shadeformCloud, shadeformInstanceType, found := strings.Cut(strings.TrimSuffix(instanceType, spotInstanceTypeSuffix), "_")
 	if !found {
 		return "", "", errors.WrapAndTrace(errors.New("could not determine shadeform cloud and instance type from instance type"))
 	}
@@ -220,14 +221,27 @@ func (c *ShadeformClient) convertShadeformInstanceTypeToV1InstanceType(shadeform
 	estimatedDeployTime := c.getEstimatedDeployTime(shadeformInstanceType)
 
 	for _, region := range shadeformInstanceType.Availability {
-		// Shadeform lists a region once per rental type; skip spot so it never marks a
-		// SKU available. Untagged entries are treated as on-demand.
-		if isSpotAvailability(region) {
-			continue
+		// Rental types have independent capacity and pricing, even within one region.
+		preemptible := isSpotAvailability(region)
+		regionalType := instanceType
+		regionalPrice := basePrice
+		usageClass := "on-demand"
+		if preemptible {
+			regionalType += spotInstanceTypeSuffix
+			usageClass = rentalTypeSpot
+			price, ok := region.AdditionalProperties["hourly_price"].(string)
+			if !ok || price == "" {
+				return nil, fmt.Errorf("missing spot hourly price for %s in %s", instanceType, region.Region)
+			}
+			amount, err := currency.NewAmount(price, UsdCurrentCode)
+			if err != nil {
+				return nil, errors.WrapAndTrace(err)
+			}
+			regionalPrice = &amount
 		}
 		instanceTypes = append(instanceTypes, v1.InstanceType{
-			ID:          v1.InstanceTypeID(c.getInstanceTypeID(instanceType, region.Region)),
-			Type:        instanceType,
+			ID:          v1.InstanceTypeID(c.getInstanceTypeID(regionalType, region.Region)),
+			Type:        regionalType,
 			VCPU:        shadeformInstanceType.Configuration.Vcpus,
 			Memory:      units.Base2Bytes(shadeformInstanceType.Configuration.MemoryInGb) * units.GiB,
 			MemoryBytes: v1.NewBytes(v1.BytesValue(shadeformInstanceType.Configuration.MemoryInGb), v1.Gigabyte),
@@ -252,7 +266,9 @@ func (c *ShadeformClient) convertShadeformInstanceTypeToV1InstanceType(shadeform
 				},
 			},
 			SupportedArchitectures: []v1.Architecture{architecture},
-			BasePrice:              basePrice,
+			BasePrice:              regionalPrice,
+			Preemptible:            preemptible,
+			SupportedUsageClasses:  []string{usageClass},
 			IsAvailable:            region.Available,
 			Location:               region.Region,
 			Provider:               CloudProviderID,

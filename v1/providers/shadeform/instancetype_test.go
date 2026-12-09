@@ -108,7 +108,7 @@ func TestConvertShadeformInstanceTypeToV1InstanceTypeRentalType(t *testing.T) {
 
 	// Built from JSON (not a struct literal) so rental_type lands in
 	// Availability.AdditionalProperties - the path isSpotAvailability reads. If the client
-	// is regenerated with a typed rental_type field, the spot cases below will fail.
+	// is regenerated with a typed rental_type field, update the adapter and these tests.
 	newInstanceType := func(t *testing.T, availabilityJSON string) openapi.InstanceType {
 		t.Helper()
 		raw := fmt.Sprintf(`{
@@ -144,12 +144,12 @@ func TestConvertShadeformInstanceTypeToV1InstanceTypeRentalType(t *testing.T) {
 		wantLocation     string
 	}{
 		{
-			name: "spot availability does not make instance type bookable",
+			name: "spot availability is independent of on-demand",
 			availabilityJSON: `[
 				{"region": "us-west-1", "available": false, "display_name": "us-west-1", "rental_type": "on_demand"},
-				{"region": "us-west-1", "available": true, "display_name": "us-west-1", "rental_type": "spot", "hourly_price": "36"}
+				{"region": "us-west-1", "available": true, "display_name": "us-west-1", "rental_type": "spot", "hourly_price": "1.50"}
 			]`,
-			wantLen:         1,
+			wantLen:         2,
 			wantIsAvailable: false,
 			wantLocation:    "us-west-1",
 		},
@@ -168,9 +168,11 @@ func TestConvertShadeformInstanceTypeToV1InstanceTypeRentalType(t *testing.T) {
 			wantLocation:     "paris-france-1",
 		},
 		{
-			name:             "spot-only region is dropped",
-			availabilityJSON: `[{"region": "us-west-1", "available": true, "display_name": "us-west-1", "rental_type": "spot", "hourly_price": "36"}]`,
-			wantLen:          0,
+			name:             "spot-only region is indexed",
+			availabilityJSON: `[{"region": "us-west-1", "available": true, "display_name": "us-west-1", "rental_type": "spot", "hourly_price": "1.50"}]`,
+			wantLen:          1,
+			wantIsAvailable:  true,
+			wantLocation:     "us-west-1",
 		},
 	}
 
@@ -179,12 +181,26 @@ func TestConvertShadeformInstanceTypeToV1InstanceTypeRentalType(t *testing.T) {
 			t.Parallel()
 
 			got, err := client.convertShadeformInstanceTypeToV1InstanceType(newInstanceType(t, tt.availabilityJSON))
-			assert.NoError(t, err)
-			assert.Len(t, got, tt.wantLen)
+			require.NoError(t, err)
+			require.Len(t, got, tt.wantLen)
+			if tt.wantLen == 2 {
+				assert.False(t, got[0].IsAvailable)
+				assert.False(t, got[0].Preemptible)
+				assert.True(t, got[1].IsAvailable)
+				assert.True(t, got[1].Preemptible)
+				assert.NotEqual(t, got[0].ID, got[1].ID)
+				assert.Equal(t, "excesssupply_B300_sxm6x8_us-west-1", string(got[0].ID))
+				assert.Equal(t, "1.50", got[1].BasePrice.Number())
+				assert.Equal(t, []string{"spot"}, got[1].SupportedUsageClasses)
+			}
 			if tt.wantLen == 1 {
 				assert.Equal(t, tt.wantIsAvailable, got[0].IsAvailable)
 				assert.Equal(t, tt.wantLocation, got[0].Location)
-				assert.Equal(t, "excesssupply_B300_sxm6x8", got[0].Type)
+				wantType := "excesssupply_B300_sxm6x8"
+				if got[0].Preemptible {
+					wantType += "_spot"
+				}
+				assert.Equal(t, wantType, got[0].Type)
 				assert.Equal(t, CloudProviderID, got[0].Cloud)
 			}
 		})
