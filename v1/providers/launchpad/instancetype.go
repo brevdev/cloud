@@ -1,8 +1,11 @@
 package v1
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -30,6 +33,7 @@ func (c *LaunchpadClient) GetInstanceTypes(ctx context.Context, args v1.GetInsta
 	}
 
 	instanceTypes := []v1.InstanceType{}
+	indexByID := make(map[v1.InstanceTypeID]int)
 	for _, launchpadInstanceType := range launchpadInstanceTypes {
 		for region, capacity := range launchpadInstanceType.Capacity {
 			// If capacity is 0, the instance type is not available in the region
@@ -43,12 +47,18 @@ func (c *LaunchpadClient) GetInstanceTypes(ctx context.Context, args v1.GetInsta
 				return nil, errors.WrapAndTrace(err)
 			}
 
-			// Collect the instance type if it is selected by the args
-			if v1.IsSelectedByArgs(*instanceType, args) {
-				instanceTypes = append(instanceTypes, *instanceType)
-			} else {
+			if !v1.IsSelectedByArgs(*instanceType, args) {
 				continue
 			}
+			if index, exists := indexByID[instanceType.ID]; exists {
+				// Launchpad returns multiple instance type responses when the only difference is their storage offerings. At
+				// provision time, Launchpad picks based on availability. This means that for Brev, we should collapse all storage
+				// offerings for the same fundamental intance type into a single instance type.
+				instanceTypes[index].SupportedStorage = commonLaunchpadStorage(instanceTypes[index].SupportedStorage, instanceType.SupportedStorage)
+				continue
+			}
+			indexByID[instanceType.ID] = len(instanceTypes)
+			instanceTypes = append(instanceTypes, *instanceType)
 		}
 	}
 
@@ -219,16 +229,44 @@ func launchpadStorageToStorages(launchpadStorage []openapi.InstanceTypeStorage) 
 	if len(launchpadStorage) == 0 {
 		return nil
 	}
-	storage := make([]v1.Storage, len(launchpadStorage))
-	for i, s := range launchpadStorage {
-		storage[i] = v1.Storage{
+	storage := make([]v1.Storage, 0, len(launchpadStorage))
+	for _, s := range launchpadStorage {
+		disk := v1.Storage{
 			Count:     1,
 			Size:      gbToBytes(s.SizeGb),
 			SizeBytes: v1.NewBytes(v1.BytesValue(s.SizeGb), v1.Gigabyte),
 			Type:      string(s.Type),
 		}
+		if index := launchpadStorageIndex(storage, disk); index >= 0 {
+			storage[index].Count++
+		} else {
+			storage = append(storage, disk)
+		}
 	}
+	slices.SortStableFunc(storage, compareLaunchpadStorage)
 	return storage
+}
+
+func commonLaunchpadStorage(storage, other []v1.Storage) []v1.Storage {
+	common := storage[:0]
+	for _, disk := range storage {
+		if index := launchpadStorageIndex(other, disk); index >= 0 {
+			disk.Count = min(disk.Count, other[index].Count)
+			common = append(common, disk)
+		}
+	}
+	return common
+}
+
+func launchpadStorageIndex(storage []v1.Storage, disk v1.Storage) int {
+	return slices.IndexFunc(storage, func(existing v1.Storage) bool {
+		existing.Count = disk.Count
+		return reflect.DeepEqual(existing, disk)
+	})
+}
+
+func compareLaunchpadStorage(a, b v1.Storage) int {
+	return cmp.Or(cmp.Compare(a.Type, b.Type), cmp.Compare(a.Size, b.Size))
 }
 
 func launchpadGpusToGpus(lpGpus []openapi.InstanceTypeGpu) []v1.GPU {
