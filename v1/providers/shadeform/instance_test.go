@@ -155,3 +155,25 @@ func TestGetInstanceNotFound(t *testing.T) {
 	_, err := client.GetInstance(context.Background(), "missing-id")
 	require.ErrorIs(t, err, v1.ErrInstanceNotFound)
 }
+
+func TestTerminateInstance(t *testing.T) {
+	for _, status := range []int{http.StatusOK, http.StatusNotFound, http.StatusServiceUnavailable} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(status)
+			}))
+			defer server.Close()
+			config := openapi.NewConfiguration()
+			config.Servers = openapi.ServerConfigurations{{URL: server.URL}}
+			client := NewShadeformClient("cred", "key")
+			client.client = openapi.NewAPIClient(config)
+
+			err := client.TerminateInstance(context.Background(), "instance-id")
+			if status == http.StatusServiceUnavailable {
+				require.ErrorContains(t, err, "503 Service Unavailable")
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}

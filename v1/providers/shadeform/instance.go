@@ -239,6 +239,9 @@ func (c *ShadeformClient) TerminateInstance(ctx context.Context, instanceID v1.C
 		defer func() { _ = httpResp.Body.Close() }()
 	}
 	if err != nil {
+		if httpResp != nil && httpResp.StatusCode == http.StatusNotFound {
+			return nil
+		}
 		return errors.WrapAndTrace(fmt.Errorf("failed to terminate instance: %w", err))
 	}
 
