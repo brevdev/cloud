@@ -147,7 +147,7 @@ func TestConvertShadeformInstanceTypeToV1InstanceTypeRentalType(t *testing.T) {
 			name: "spot availability is independent of on-demand",
 			availabilityJSON: `[
 				{"region": "us-west-1", "available": false, "display_name": "us-west-1", "rental_type": "on_demand"},
-				{"region": "us-west-1", "available": true, "display_name": "us-west-1", "rental_type": "spot", "hourly_price": "1.50"}
+				{"region": "us-west-1", "available": true, "display_name": "us-west-1", "rental_type": "spot", "hourly_price": "1.505"}
 			]`,
 			wantLen:         2,
 			wantIsAvailable: false,
@@ -190,7 +190,8 @@ func TestConvertShadeformInstanceTypeToV1InstanceTypeRentalType(t *testing.T) {
 				assert.True(t, got[1].Preemptible)
 				assert.NotEqual(t, got[0].ID, got[1].ID)
 				assert.Equal(t, "excesssupply_B300_sxm6x8_us-west-1", string(got[0].ID))
-				assert.Equal(t, "1.50", got[1].BasePrice.Number())
+				assert.Equal(t, "36.00", got[0].BasePrice.Number())
+				assert.Equal(t, "1.505", got[1].BasePrice.Number())
 				assert.Equal(t, []string{"spot"}, got[1].SupportedUsageClasses)
 			}
 			if tt.wantLen == 1 {

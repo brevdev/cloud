@@ -208,7 +208,7 @@ func (c *ShadeformClient) convertShadeformInstanceTypeToV1InstanceType(shadeform
 
 	instanceTypes := []v1.InstanceType{}
 
-	basePrice, err := convertHourlyPriceToAmount(shadeformInstanceType.HourlyPrice)
+	basePrice, err := convertHourlyPriceCentsToAmount(shadeformInstanceType.HourlyPrice)
 	if err != nil {
 		return nil, errors.WrapAndTrace(err)
 	}
@@ -229,15 +229,15 @@ func (c *ShadeformClient) convertShadeformInstanceTypeToV1InstanceType(shadeform
 		if preemptible {
 			regionalType += spotInstanceTypeSuffix
 			usageClass = rentalTypeSpot
+			// Spot types carry their own pricing field, see: https://docs.shadeform.ai/guides/spotinstances#finding-spot-capacity
 			price, ok := region.AdditionalProperties["hourly_price"].(string)
 			if !ok || price == "" {
 				return nil, fmt.Errorf("missing spot hourly price for %s in %s", instanceType, region.Region)
 			}
-			amount, err := currency.NewAmount(price, UsdCurrentCode)
+			regionalPrice, err = convertHourlyPriceStringToAmount(price)
 			if err != nil {
-				return nil, errors.WrapAndTrace(err)
+				return nil, err
 			}
-			regionalPrice = &amount
 		}
 		instanceTypes = append(instanceTypes, v1.InstanceType{
 			ID:          v1.InstanceTypeID(c.getInstanceTypeID(regionalType, region.Region)),
@@ -288,10 +288,12 @@ func isSpotAvailability(availability openapi.Availability) bool {
 	return strings.EqualFold(rentalType, rentalTypeSpot)
 }
 
-func convertHourlyPriceToAmount(hourlyPrice int32) (*currency.Amount, error) {
-	number := fmt.Sprintf("%.2f", float64(hourlyPrice)/100)
+func convertHourlyPriceCentsToAmount(hourlyPriceCents int32) (*currency.Amount, error) {
+	return convertHourlyPriceStringToAmount(fmt.Sprintf("%.2f", float64(hourlyPriceCents)/100))
+}
 
-	amount, err := currency.NewAmount(number, UsdCurrentCode)
+func convertHourlyPriceStringToAmount(hourlyPriceUSD string) (*currency.Amount, error) {
+	amount, err := currency.NewAmount(hourlyPriceUSD, UsdCurrentCode)
 	if err != nil {
 		return nil, errors.WrapAndTrace(err)
 	}
