@@ -89,15 +89,15 @@ func TestGetReclaimedInstanceAfterItDisappearsFromList(t *testing.T) {
 	assert.Equal(t, v1.LifecycleStatusPreempted, instance.Status.LifecycleStatus)
 }
 
-func TestCreateInstanceRentalType(t *testing.T) {
-	for _, spot := range []bool{false, true} {
-		t.Run(map[bool]string{false: "on_demand", true: "spot"}[spot], func(t *testing.T) {
-			rentalType := "on_demand"
-			instanceType := "excesssupply_A100_80GB"
-			if spot {
-				rentalType = "spot"
-				instanceType += "_spot"
-			}
+func TestCreateInstanceRentalTypeFollowsInstanceType(t *testing.T) {
+	for _, spotSKU := range []bool{false, true} {
+		rentalType := "on_demand"
+		instanceType := "excesssupply_A100_80GB"
+		if spotSKU {
+			rentalType = "spot"
+			instanceType += "_spot"
+		}
+		t.Run(rentalType, func(t *testing.T) {
 			data := shadeformInstanceJSON(t, "creating", "", rentalType)
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
@@ -107,7 +107,7 @@ func TestCreateInstanceRentalType(t *testing.T) {
 					require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
 					assert.Equal(t, "A100_80GB", req["shade_instance_type"])
 					assert.Equal(t, true, req["shade_cloud"])
-					if spot {
+					if spotSKU {
 						assert.Equal(t, "spot", req["rental_type"])
 					} else {
 						assert.NotContains(t, req, "rental_type")
@@ -125,21 +125,15 @@ func TestCreateInstanceRentalType(t *testing.T) {
 			config := openapi.NewConfiguration()
 			config.Servers = openapi.ServerConfigurations{{URL: server.URL}}
 			client.client = openapi.NewAPIClient(config)
-			instance, err := client.CreateInstance(context.Background(), v1.CreateInstanceAttrs{InstanceType: instanceType, UseSpot: spot, RefID: "ref", Location: "us-central-1"})
+			instance, err := client.CreateInstance(context.Background(), v1.CreateInstanceAttrs{
+				InstanceType: instanceType,
+				UseSpot:      !spotSKU,
+				RefID:        "ref",
+				Location:     "us-central-1",
+			})
 			require.NoError(t, err)
-			assert.Equal(t, spot, instance.Spot)
+			assert.Equal(t, spotSKU, instance.Spot)
 		})
-	}
-}
-
-func TestCreateInstanceRejectsMismatchedSpotSelection(t *testing.T) {
-	client := NewShadeformClient("cred", "key")
-	for _, attrs := range []v1.CreateInstanceAttrs{
-		{InstanceType: "excesssupply_A100_spot"},
-		{InstanceType: "excesssupply_A100", UseSpot: true},
-	} {
-		_, err := client.CreateInstance(context.Background(), attrs)
-		require.ErrorContains(t, err, "spot selection must match")
 	}
 }
 

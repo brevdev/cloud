@@ -31,9 +31,6 @@ type DefaultErrorResponse struct {
 }
 
 func (c *ShadeformClient) CreateInstance(ctx context.Context, attrs v1.CreateInstanceAttrs) (*v1.Instance, error) { //nolint:gocyclo,funlen // ok
-	if attrs.UseSpot != strings.HasSuffix(attrs.InstanceType, spotInstanceTypeSuffix) {
-		return nil, errors.New("shadeform spot selection must match a _spot instance type")
-	}
 	authCtx := c.makeAuthContext(ctx)
 
 	c.logger.Debug(ctx, "Creating instance", v1.LogField("instanceAttrs", attrs))
@@ -113,7 +110,7 @@ func (c *ShadeformClient) CreateInstance(ctx context.Context, attrs v1.CreateIns
 	}
 
 	// See: https://docs.shadeform.ai/guides/spotinstances#launching-a-spot-instance
-	if attrs.UseSpot {
+	if strings.HasSuffix(attrs.InstanceType, spotInstanceTypeSuffix) {
 		req.AdditionalProperties = map[string]any{rentalTypeKey: rentalTypeSpot}
 	}
 
