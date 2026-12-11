@@ -16,12 +16,13 @@ import (
 )
 
 const (
-	hostname              = "shadecloud"
-	refIDTagName          = "refID"
-	cloudCredRefIDTagName = "cloudCredRefID" //nolint:gosec // not a secret
-	instanceNameFormat    = "%v_%v"
-	instanceNameSeparator = "_"
-	outOfStockErrorCode   = "OUT_OF_STOCK"
+	hostname                 = "shadecloud"
+	refIDTagName             = "refID"
+	cloudCredRefIDTagName    = "cloudCredRefID" //nolint:gosec // not a secret
+	instanceNameFormat       = "%v_%v"
+	instanceNameSeparator    = "_"
+	outOfStockErrorCode      = "OUT_OF_STOCK"
+	lifecycleStatusPreempted = "preempted"
 )
 
 type DefaultErrorResponse struct {
@@ -106,6 +107,11 @@ func (c *ShadeformClient) CreateInstance(ctx context.Context, attrs v1.CreateIns
 				Base64Script: base64Script,
 			},
 		},
+	}
+
+	// See: https://docs.shadeform.ai/guides/spotinstances#launching-a-spot-instance
+	if strings.HasSuffix(attrs.InstanceType, spotInstanceTypeSuffix) {
+		req.AdditionalProperties = map[string]any{rentalTypeKey: rentalTypeSpot}
 	}
 
 	resp, httpResp, err := c.client.DefaultAPI.InstancesCreate(authCtx).CreateRequest(req).Execute()
@@ -204,6 +210,9 @@ func (c *ShadeformClient) GetInstance(ctx context.Context, instanceID v1.CloudPr
 		defer func() { _ = httpResp.Body.Close() }()
 	}
 	if err != nil {
+		if httpResp != nil && httpResp.StatusCode == http.StatusNotFound {
+			return nil, v1.ErrInstanceNotFound
+		}
 		return nil, errors.WrapAndTrace(fmt.Errorf("failed to get instance: %w", err))
 	}
 
@@ -227,6 +236,9 @@ func (c *ShadeformClient) TerminateInstance(ctx context.Context, instanceID v1.C
 		defer func() { _ = httpResp.Body.Close() }()
 	}
 	if err != nil {
+		if httpResp != nil && httpResp.StatusCode == http.StatusNotFound {
+			return nil
+		}
 		return errors.WrapAndTrace(fmt.Errorf("failed to terminate instance: %w", err))
 	}
 
@@ -272,18 +284,35 @@ func (c *ShadeformClient) MergeInstanceTypeForUpdate(_ v1.InstanceType, newInsta
 	return newInstanceType
 }
 
-func (c *ShadeformClient) getLifecycleStatus(status string) v1.LifecycleStatus {
+type HasLifecycleStatus interface {
+	GetStatus() openapi.Status
+	GetStatusDetails() string
+}
+
+func (c *ShadeformClient) getLifecycleStatus(hasLifecycleStatus HasLifecycleStatus) v1.LifecycleStatus {
 	var lifecycleStatus v1.LifecycleStatus
-	switch status {
-	case "creating":
+	switch hasLifecycleStatus.GetStatus() {
+	case openapi.CREATING:
 		lifecycleStatus = v1.LifecycleStatusPending
-	case "pending_provider":
+	case openapi.PENDING_PROVIDER:
 		lifecycleStatus = v1.LifecycleStatusPending
-	case "pending":
+	case openapi.PENDING:
 		lifecycleStatus = v1.LifecycleStatusPending
-	case "active":
+	case openapi.ACTIVE:
 		lifecycleStatus = v1.LifecycleStatusRunning
-	case "error":
+	case openapi.DELETING:
+		if hasLifecycleStatus.GetStatusDetails() == lifecycleStatusPreempted {
+			lifecycleStatus = v1.LifecycleStatusPreempting
+		} else {
+			lifecycleStatus = v1.LifecycleStatusTerminating
+		}
+	case openapi.DELETED:
+		if hasLifecycleStatus.GetStatusDetails() == lifecycleStatusPreempted {
+			lifecycleStatus = v1.LifecycleStatusPreempted
+		} else {
+			lifecycleStatus = v1.LifecycleStatusTerminated
+		}
+	case openapi.ERROR:
 		lifecycleStatus = v1.LifecycleStatusFailed
 	default:
 		lifecycleStatus = v1.LifecycleStatusPending
@@ -294,7 +323,11 @@ func (c *ShadeformClient) getLifecycleStatus(status string) v1.LifecycleStatus {
 // convertInstanceInfoResponseToV1Instance - converts Instance Info to v1 instance
 func (c *ShadeformClient) convertInstanceInfoResponseToV1Instance(instanceInfo openapi.InstanceInfoResponse) (*v1.Instance, error) {
 	instanceType := c.getInstanceType(instanceInfo.Cloud, instanceInfo.ShadeInstanceType)
-	lifeCycleStatus := c.getLifecycleStatus(string(instanceInfo.Status))
+	spot := isSpotRental(instanceInfo.AdditionalProperties)
+	if spot {
+		instanceType += spotInstanceTypeSuffix
+	}
+	lifeCycleStatus := c.getLifecycleStatus(&instanceInfo)
 
 	tags, err := c.convertShadeformTagToV1Tag(instanceInfo.Tags)
 	if err != nil {
@@ -332,7 +365,7 @@ func (c *ShadeformClient) convertInstanceInfoResponseToV1Instance(instanceInfo o
 		Status: v1.Status{
 			LifecycleStatus: lifeCycleStatus,
 		},
-		Spot:           false,
+		Spot:           spot,
 		Location:       instanceInfo.Region,
 		Stoppable:      false,
 		Rebootable:     true,
@@ -347,7 +380,11 @@ func (c *ShadeformClient) convertInstanceInfoResponseToV1Instance(instanceInfo o
 // different from instance info response and expected to diverge so keeping it as a separate function for now
 func (c *ShadeformClient) convertShadeformInstanceToV1Instance(shadeformInstance openapi.Instance) (*v1.Instance, error) {
 	instanceType := c.getInstanceType(shadeformInstance.Cloud, shadeformInstance.ShadeInstanceType)
-	lifeCycleStatus := c.getLifecycleStatus(string(shadeformInstance.Status))
+	spot := isSpotRental(shadeformInstance.AdditionalProperties)
+	if spot {
+		instanceType += spotInstanceTypeSuffix
+	}
+	lifeCycleStatus := c.getLifecycleStatus(&shadeformInstance)
 
 	tags, err := c.convertShadeformTagToV1Tag(shadeformInstance.Tags)
 	if err != nil {
@@ -369,22 +406,23 @@ func (c *ShadeformClient) convertShadeformInstanceToV1Instance(shadeformInstance
 	diskSize := units.Base2Bytes(shadeformInstance.Configuration.StorageInGb) * units.GiB
 
 	instance := &v1.Instance{
-		Name:          shadeformInstance.Name,
-		CreatedAt:     shadeformInstance.CreatedAt,
-		CloudID:       v1.CloudProviderInstanceID(shadeformInstance.Id),
-		PublicIP:      shadeformInstance.Ip,
-		PublicDNS:     shadeformInstance.Ip,
-		Hostname:      hostname,
-		ImageID:       shadeformInstance.Configuration.Os,
-		InstanceType:  instanceType,
-		DiskSize:      diskSize,
-		DiskSizeBytes: v1.NewBytes(v1.BytesValue(shadeformInstance.Configuration.StorageInGb), v1.Gigabyte),
-		SSHUser:       shadeformInstance.SshUser,
-		SSHPort:       int(shadeformInstance.SshPort),
+		Name:           shadeformInstance.Name,
+		CreatedAt:      shadeformInstance.CreatedAt,
+		CloudID:        v1.CloudProviderInstanceID(shadeformInstance.Id),
+		PublicIP:       shadeformInstance.Ip,
+		PublicDNS:      shadeformInstance.Ip,
+		Hostname:       hostname,
+		ImageID:        shadeformInstance.Configuration.Os,
+		InstanceType:   instanceType,
+		InstanceTypeID: v1.InstanceTypeID(c.getInstanceTypeID(instanceType, shadeformInstance.Region)),
+		DiskSize:       diskSize,
+		DiskSizeBytes:  v1.NewBytes(v1.BytesValue(shadeformInstance.Configuration.StorageInGb), v1.Gigabyte),
+		SSHUser:        shadeformInstance.SshUser,
+		SSHPort:        int(shadeformInstance.SshPort),
 		Status: v1.Status{
 			LifecycleStatus: lifeCycleStatus,
 		},
-		Spot:           false,
+		Spot:           spot,
 		Location:       shadeformInstance.Region,
 		Stoppable:      false,
 		Rebootable:     true,
@@ -422,4 +460,13 @@ func (c *ShadeformClient) getTag(shadeformTag string) (string, string, error) {
 		return "", "", errors.WrapAndTrace(fmt.Errorf("tag %v does not conform to the key value tag format", shadeformTag))
 	}
 	return key, value, nil
+}
+
+// rental_terms is retained by the generated client's additional properties.
+func isSpotRental(properties map[string]any) bool {
+	terms, ok := properties["rental_terms"].(map[string]any)
+	if !ok {
+		return false
+	}
+	return terms[rentalTypeKey] == rentalTypeSpot
 }

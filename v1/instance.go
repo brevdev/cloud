@@ -111,6 +111,8 @@ const (
 	LifecycleStatusSuspended   LifecycleStatus = "suspended"
 	LifecycleStatusTerminating LifecycleStatus = "terminating"
 	LifecycleStatusTerminated  LifecycleStatus = "terminated"
+	LifecycleStatusPreempting  LifecycleStatus = "preempting"
+	LifecycleStatusPreempted   LifecycleStatus = "preempted"
 	LifecycleStatusFailed      LifecycleStatus = "failed"
 )
 
