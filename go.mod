@@ -1,6 +1,6 @@
 module github.com/brevdev/cloud
 
-go 1.26.11
+go 1.26.12
 
 require (
 	github.com/NexGenCloud/hyperstack-sdk-go v1.55.1-alpha
