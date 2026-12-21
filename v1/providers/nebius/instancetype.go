@@ -466,31 +466,10 @@ func nebiusPlatformArchitecture(platformName string) v1.Architecture {
 	return architecture
 }
 
-// isPlatformSupported checks if a platform should be included in instance types
+// isPlatformSupported checks if a platform should be included in instance types.
+// Nebius is restricted to CPU instance types, so GPU platforms are not listed.
 func (c *NebiusClient) isPlatformSupported(platformName string) bool {
-	platformLower := strings.ToLower(platformName)
-
-	if parseBlackwellGPUType(platformName) != "" {
-		return true
-	}
-
-	// For GPU platforms: only accept known GPU types
-	// Check for specific GPU model names (with or without "gpu-" prefix)
-	knownGPUTypes := []string{
-		"h100", "h200", "l40s", "a100", "v100", "a10", "t4", "l4", "rtx6000",
-	}
-	for _, gpuType := range knownGPUTypes {
-		if strings.Contains(platformLower, gpuType) {
-			return true
-		}
-	}
-
-	// For CPU platforms: only accept specific types to avoid polluting the list
-	if strings.Contains(platformLower, "cpu-d3") || strings.Contains(platformLower, "cpu-e2") {
-		return true
-	}
-
-	return false
+	return c.isCPUOnlyPlatform(platformName)
 }
 
 // isCPUOnlyPlatform checks if a platform is CPU-only (no GPUs)
