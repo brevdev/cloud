@@ -654,14 +654,8 @@ func TestIntegration_GetInstanceTypes(t *testing.T) {
 		}
 		t.Logf("  CPU-only: %d", cpuCount)
 
-		// Verify we have at least some instance types (either GPU or CPU)
 		assert.Greater(t, len(instanceTypes), 0, "Should have at least one instance type with quota")
-
-		// If no GPU quota is available, that's okay - just log it
-		if len(gpuCounts) == 0 {
-			t.Logf("No GPU quota allocated - only CPU instances available")
-			t.Logf("   To test GPU instances, request GPU quota from Nebius support")
-		}
+		assert.Empty(t, gpuCounts, "Nebius should only list CPU instance types")
 
 		// Verify CPU presets are limited per region
 		if cpuCount > 0 {

@@ -97,6 +97,9 @@ This ensures that dev-plane can correctly look up the instance type in the datab
 
 **Without this**, dev-plane would construct an incorrect ID like `"nebius-brev-dev1-eu-north1-noSub-gpu-l40s"` which doesn't exist in the database, causing `"ent: instance_type not found"` errors.
 
+### CPU-Only Instance Types
+`GetInstanceTypes` lists only CPU platforms (`cpu-d3` and `cpu-e2`, first 3 presets of each per region). GPU platforms are filtered out by `isPlatformSupported()` in `instancetype.go`; the GPU-specific handling below is left in place so GPU types can be re-enabled by changing that one function.
+
 ### GPU VRAM Mapping
 GPU memory (VRAM) is populated via static mapping since the Nebius SDK doesn't natively provide this information:
 - L40S: 48 GiB
