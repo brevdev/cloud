@@ -5,6 +5,7 @@ import (
 	_ "embed"
 	"encoding/base64"
 	"fmt"
+	"net"
 	"strings"
 	"time"
 
@@ -46,6 +47,12 @@ var dockerFirewallDropIn string
 
 //nolint:funlen // Complex instance creation with resource management
 func (c *NebiusClient) CreateInstance(ctx context.Context, attrs v1.CreateInstanceAttrs) (*v1.Instance, error) {
+	// Validate firewall input before allocating any provider resources.
+	cloudInitUserData, err := generateCloudInitUserData(attrs.PublicKey, attrs.FirewallRules)
+	if err != nil {
+		return nil, fmt.Errorf("failed to generate cloud-init user data: %w", err)
+	}
+
 	// Parse platform and preset from instance type
 	platform, preset, err := c.parseInstanceType(ctx, attrs.InstanceType)
 	if err != nil {
@@ -89,10 +96,6 @@ func (c *NebiusClient) CreateInstance(ctx context.Context, attrs v1.CreateInstan
 	if err != nil {
 		return nil, fmt.Errorf("failed to create boot disk: %w", err)
 	}
-
-	// Generate cloud-init user-data for SSH key injection and firewall configuration
-	// This is similar to Shadeform's LaunchConfiguration approach but uses cloud-init
-	cloudInitUserData := generateCloudInitUserData(attrs.PublicKey, attrs.FirewallRules)
 
 	// Create instance specification
 	instanceSpec := &compute.InstanceSpec{
@@ -1534,7 +1537,12 @@ func (c *NebiusClient) cleanupOrphanedBootDisks(ctx context.Context, testID stri
 
 // generateCloudInitUserData generates a cloud-init user-data script for SSH key injection and firewall configuration
 // This is inspired by Shadeform's LaunchConfiguration approach but uses cloud-init directly.
-func generateCloudInitUserData(publicKey string, firewallRules v1.FirewallRules) string {
+func generateCloudInitUserData(publicKey string, firewallRules v1.FirewallRules) (string, error) {
+	firewallCommands, err := generateUFWCommands(firewallRules)
+	if err != nil {
+		return "", err
+	}
+
 	// Start with cloud-init header
 	script := `#cloud-config
 packages:
@@ -1556,7 +1564,7 @@ packages:
 
 	// Generate UFW firewall commands (similar to Shadeform's approach)
 	// UFW (Uncomplicated Firewall) is available on Ubuntu/Debian instances
-	commands = append(commands, generateUFWCommands(firewallRules)...)
+	commands = append(commands, firewallCommands...)
 
 	// Apply immediately for images where Docker is already running. The
 	// docker.service ExecStartPost hook handles images where Docker starts later.
@@ -1572,12 +1580,12 @@ packages:
 		}
 	}
 
-	return script
+	return script, nil
 }
 
 // generateUFWCommands generates UFW firewall commands similar to Shadeform
 // This follows the same pattern as Shadeform's GenerateFirewallScript
-func generateUFWCommands(firewallRules v1.FirewallRules) []string {
+func generateUFWCommands(firewallRules v1.FirewallRules) ([]string, error) {
 	commands := []string{
 		"ufw --force reset",          // Reset to clean state
 		"ufw default deny incoming",  // Default deny incoming
@@ -1588,18 +1596,26 @@ func generateUFWCommands(firewallRules v1.FirewallRules) []string {
 
 	// Add ingress rules
 	for _, rule := range firewallRules.IngressRules {
-		commands = append(commands, convertIngressRuleToUFW(rule)...)
+		ruleCommands, err := convertIngressRuleToUFW(rule)
+		if err != nil {
+			return nil, err
+		}
+		commands = append(commands, ruleCommands...)
 	}
 
 	// Add egress rules
 	for _, rule := range firewallRules.EgressRules {
-		commands = append(commands, convertEgressRuleToUFW(rule)...)
+		ruleCommands, err := convertEgressRuleToUFW(rule)
+		if err != nil {
+			return nil, err
+		}
+		commands = append(commands, ruleCommands...)
 	}
 
 	// Enable the firewall
 	commands = append(commands, "ufw --force enable")
 
-	return commands
+	return commands, nil
 }
 
 const (
@@ -1652,35 +1668,16 @@ write_files:
 }
 
 // convertIngressRuleToUFW converts an ingress firewall rule to UFW command(s)
-func convertIngressRuleToUFW(rule v1.FirewallRule) []string {
-	cmds := []string{}
-	portSpecs := []string{}
-
-	if rule.FromPort == rule.ToPort {
-		portSpecs = append(portSpecs, fmt.Sprintf("port %d", rule.FromPort))
-	} else {
-		// Port ranges require two separate rules for tcp and udp
-		portSpecs = append(portSpecs, fmt.Sprintf("port %d:%d proto tcp", rule.FromPort, rule.ToPort))
-		portSpecs = append(portSpecs, fmt.Sprintf("port %d:%d proto udp", rule.FromPort, rule.ToPort))
-	}
-
-	if len(rule.IPRanges) == 0 {
-		for _, portSpec := range portSpecs {
-			cmds = append(cmds, fmt.Sprintf("ufw allow in from any to any %s", portSpec))
-		}
-	} else {
-		for _, ipRange := range rule.IPRanges {
-			for _, portSpec := range portSpecs {
-				cmds = append(cmds, fmt.Sprintf("ufw allow in from %s to any %s", ipRange, portSpec))
-			}
-		}
-	}
-
-	return cmds
+func convertIngressRuleToUFW(rule v1.FirewallRule) ([]string, error) {
+	return convertRuleToUFW(rule, "ufw allow in from %s to any %s")
 }
 
 // convertEgressRuleToUFW converts an egress firewall rule to UFW command(s)
-func convertEgressRuleToUFW(rule v1.FirewallRule) []string {
+func convertEgressRuleToUFW(rule v1.FirewallRule) ([]string, error) {
+	return convertRuleToUFW(rule, "ufw allow out to %s %s")
+}
+
+func convertRuleToUFW(rule v1.FirewallRule, commandFormat string) ([]string, error) {
 	cmds := []string{}
 	portSpecs := []string{}
 
@@ -1694,15 +1691,20 @@ func convertEgressRuleToUFW(rule v1.FirewallRule) []string {
 
 	if len(rule.IPRanges) == 0 {
 		for _, portSpec := range portSpecs {
-			cmds = append(cmds, fmt.Sprintf("ufw allow out to any %s", portSpec))
+			cmds = append(cmds, fmt.Sprintf(commandFormat, "any", portSpec))
 		}
 	} else {
 		for _, ipRange := range rule.IPRanges {
+			_, network, err := net.ParseCIDR(ipRange)
+			if err != nil {
+				return nil, fmt.Errorf("invalid firewall CIDR %q: %w", ipRange, err)
+			}
+			ipRange = network.String()
 			for _, portSpec := range portSpecs {
-				cmds = append(cmds, fmt.Sprintf("ufw allow out to %s %s", ipRange, portSpec))
+				cmds = append(cmds, fmt.Sprintf(commandFormat, ipRange, portSpec))
 			}
 		}
 	}
 
-	return cmds
+	return cmds, nil
 }
