@@ -522,6 +522,64 @@ func TestInstanceDescription(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestInstanceDescriptionRefIDWithUnderscores(t *testing.T) {
+	description, err := makeInstanceDescription("dev", "credential-ref", "ref_with_underscores")
+	require.NoError(t, err)
+
+	stage, cloudCredRefID, refID, err := parseInstanceDescription(description)
+	require.NoError(t, err)
+	assert.Equal(t, "dev", stage)
+	assert.Equal(t, "credential-ref", cloudCredRefID)
+	assert.Equal(t, "ref_with_underscores", refID)
+}
+
+func TestCreateInstanceRejectsAmbiguousDescription(t *testing.T) {
+	for _, test := range []struct {
+		name         string
+		tags         v1.Tags
+		credentialID string
+		wantError    string
+	}{
+		{
+			name:      "stage tag",
+			tags:      v1.Tags{devPlaneStageTag: "foo_bar"},
+			wantError: "verda instance stage must not contain underscores",
+		},
+		{
+			name:      "credential tag",
+			tags:      v1.Tags{cloudCredIDTag: "credential_ref"},
+			wantError: "verda instance cloud credential reference ID must not contain underscores",
+		},
+		{
+			name:         "fallback credential reference",
+			credentialID: "credential_ref",
+			wantError:    "verda instance cloud credential reference ID must not contain underscores",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server := newVerdaTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+				t.Errorf("unexpected API request: %s %s", r.Method, r.URL.Path)
+				http.Error(w, "unexpected request", http.StatusInternalServerError)
+			})
+			defer server.Close()
+
+			client := newTestVerdaClient(t, server)
+			if test.credentialID != "" {
+				client.refID = test.credentialID
+			}
+			instance, err := client.CreateInstance(context.Background(), v1.CreateInstanceAttrs{
+				RefID:        "ref-123",
+				Location:     "FIN-03",
+				InstanceType: "1H100.80S.22V",
+				PublicKey:    "unused-public-key",
+				Tags:         test.tags,
+			})
+			require.EqualError(t, err, test.wantError)
+			assert.Nil(t, instance)
+		})
+	}
+}
+
 func findInstanceType(t *testing.T, instanceTypes []v1.InstanceType, typeName string) v1.InstanceType {
 	t.Helper()
 	for _, instanceType := range instanceTypes {

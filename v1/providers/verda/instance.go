@@ -404,6 +404,13 @@ func verdaStatusToLifecycleStatus(status string) v1.LifecycleStatus {
 }
 
 func makeInstanceDescription(stage, cloudCredRefID, refID string) (string, error) {
+	// SplitN preserves separators only in the final field (refID).
+	if strings.Contains(stage, instanceIdentitySeparator) {
+		return "", errors.New("verda instance stage must not contain underscores")
+	}
+	if strings.Contains(cloudCredRefID, instanceIdentitySeparator) {
+		return "", errors.New("verda instance cloud credential reference ID must not contain underscores")
+	}
 	description := strings.Join([]string{stage, cloudCredRefID, refID}, instanceIdentitySeparator)
 	if len(description) > maxInstanceDescriptionLength {
 		return "", fmt.Errorf(
