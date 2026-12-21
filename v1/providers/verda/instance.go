@@ -57,11 +57,8 @@ func (c *VerdaClient) CreateInstance(ctx context.Context, attrs v1.CreateInstanc
 	if stage == "" {
 		stage = "unknown"
 	}
-	cloudCredRefID := attrs.Tags[cloudCredIDTag]
-	if cloudCredRefID == "" {
-		cloudCredRefID = c.refID
-	}
-	description, err := makeInstanceDescription(stage, cloudCredRefID, attrs.RefID)
+	// Credential ownership comes from the client, never from caller-supplied tags.
+	description, err := makeInstanceDescription(stage, c.refID, attrs.RefID)
 	if err != nil {
 		return nil, err
 	}
