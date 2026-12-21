@@ -362,9 +362,9 @@ func TestInstanceLifecycle(t *testing.T) { //nolint:gocyclo,funlen // One fixtur
 	assert.Equal(t, "Brev Validation VM", instance.Name)
 	assert.Equal(t, "Brev Validation VM", instance.Hostname)
 	assert.Equal(t, "ref-123", instance.RefID)
-	assert.Equal(t, "tagged-credential", instance.CloudCredRefID)
+	assert.Equal(t, "credential-ref", instance.CloudCredRefID)
 	assert.Equal(t, "dev", instance.Tags["dev-plane-stage"])
-	assert.Equal(t, "tagged-credential", instance.Tags["dev-plane-x-cloudCredId"])
+	assert.Equal(t, "credential-ref", instance.Tags["dev-plane-x-cloudCredId"])
 	assert.Equal(t, "ubuntu-24.04-cuda-12.8-open-docker", instance.ImageID)
 	assert.Equal(t, "brev", instance.SSHUser)
 	assert.Equal(t, v1.LifecycleStatusPending, instance.Status.LifecycleStatus)
@@ -373,7 +373,7 @@ func TestInstanceLifecycle(t *testing.T) { //nolint:gocyclo,funlen // One fixtur
 	assert.Equal(t, v1.NewBytes(100, v1.Gibibyte), instance.DiskSizeBytes)
 	assertLegacyBytesMatch(t, instance.DiskSize, instance.DiskSizeBytes)
 
-	assert.Equal(t, "dev_tagged-credential_ref-123", createdRequest.Description)
+	assert.Equal(t, "dev_credential-ref_ref-123", createdRequest.Description)
 	assert.LessOrEqual(t, len(createdRequest.Description), maxInstanceDescriptionLength)
 	assert.Equal(t, "brev-key-ref-123", createdSSHKey.Name)
 	assert.Equal(t, authorizedKey, createdSSHKey.PublicKey)
@@ -384,6 +384,12 @@ func TestInstanceLifecycle(t *testing.T) { //nolint:gocyclo,funlen // One fixtur
 	assert.Equal(t, []string{"ssh-key-1"}, createdRequest.SSHKeyIDs)
 	require.NotNil(t, createdRequest.OSVolume)
 	assert.Equal(t, 100, createdRequest.OSVolume.Size)
+
+	// Reading the instance back must preserve the client's credential despite the conflicting input tag.
+	fetched, err := client.GetInstance(context.Background(), instance.CloudID)
+	require.NoError(t, err)
+	assert.Equal(t, "credential-ref", fetched.CloudCredRefID)
+	assert.Equal(t, "credential-ref", fetched.Tags[cloudCredIDTag])
 
 	require.NoError(t, client.TerminateInstance(context.Background(), instance.CloudID))
 	assert.Equal(t, verdago.ActionDelete, actionRequest.Action)
