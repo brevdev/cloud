@@ -1,12 +1,14 @@
 package v1
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
 
 	v1 "github.com/brevdev/cloud/v1"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func createTestClient() *NebiusClient {
@@ -85,7 +87,8 @@ func TestNebiusClient_MergeInstanceForUpdate(t *testing.T) {
 }
 
 func TestGenerateCloudInitUserDataInstallsDockerFirewallHook(t *testing.T) {
-	script := generateCloudInitUserData("ssh-rsa test", v1.FirewallRules{})
+	script, err := generateCloudInitUserData("ssh-rsa test", v1.FirewallRules{})
+	require.NoError(t, err)
 
 	assert.NotContains(t, script, "iptables-persistent")
 	assert.NotContains(t, script, "netfilter-persistent")
@@ -513,6 +516,85 @@ func TestParseInstanceTypeFormat(t *testing.T) {
 					presetName := strings.Join(parts[presetStartIdx:], "-")
 					assert.Equal(t, tt.expectedPreset, presetName, "Should extract correct preset name")
 				}
+			}
+		})
+	}
+}
+
+func TestCloudInitCanonicalizesFirewallCIDRs(t *testing.T) {
+	script, err := generateCloudInitUserData("", v1.FirewallRules{
+		IngressRules: []v1.FirewallRule{{
+			FromPort: 8080,
+			ToPort:   8080,
+			IPRanges: []string{"192.0.2.129/24", "2001:0db8::1234/64"},
+		}},
+		EgressRules: []v1.FirewallRule{{
+			FromPort: 8000,
+			ToPort:   8002,
+			IPRanges: []string{"198.51.100.129/24", "2001:0db8:1::1234/64"},
+		}},
+	})
+	require.NoError(t, err)
+	assert.Contains(t, script, "ufw allow in from 192.0.2.0/24 to any port 8080")
+	assert.Contains(t, script, "ufw allow in from 2001:db8::/64 to any port 8080")
+	assert.Contains(t, script, "ufw allow out to 198.51.100.0/24 port 8000:8002 proto tcp")
+	assert.Contains(t, script, "ufw allow out to 198.51.100.0/24 port 8000:8002 proto udp")
+	assert.Contains(t, script, "ufw allow out to 2001:db8:1::/64 port 8000:8002 proto tcp")
+	assert.Contains(t, script, "ufw allow out to 2001:db8:1::/64 port 8000:8002 proto udp")
+}
+
+func TestCloudInitFirewallWithoutSources(t *testing.T) {
+	script, err := generateCloudInitUserData("", v1.FirewallRules{
+		IngressRules: []v1.FirewallRule{{FromPort: 8000, ToPort: 8002}},
+		EgressRules:  []v1.FirewallRule{{FromPort: 443, ToPort: 443}},
+	})
+	require.NoError(t, err)
+	assert.Contains(t, script, "ufw allow in from any to any port 8000:8002 proto tcp")
+	assert.Contains(t, script, "ufw allow in from any to any port 8000:8002 proto udp")
+	assert.Contains(t, script, "ufw allow out to any port 443")
+}
+
+func TestCreateInstanceRejectsInvalidFirewallCIDRsBeforeProviderCalls(t *testing.T) {
+	invalidCIDRs := []string{
+		"0.0.0.0/0$(echo injected)",
+		"0.0.0.0/0`echo injected`",
+		"0.0.0.0/0; echo injected",
+		"0.0.0.0/0\necho injected",
+		"0.0.0.0/0 --force",
+		"not-a-cidr",
+		"192.0.2.1/33",
+		"2001:db8::/129",
+		"192.0.2.1",
+		"",
+	}
+	for _, direction := range []string{"ingress", "egress"} {
+		t.Run(direction, func(t *testing.T) {
+			for _, cidr := range invalidCIDRs {
+				t.Run(cidr, func(t *testing.T) {
+					rules := []v1.FirewallRule{{
+						FromPort: 8080,
+						ToPort:   8080,
+						IPRanges: []string{"192.0.2.0/24", cidr},
+					}}
+					firewall := v1.FirewallRules{}
+					if direction == "ingress" {
+						firewall.IngressRules = rules
+					} else {
+						firewall.EgressRules = rules
+					}
+
+					script, err := generateCloudInitUserData("", firewall)
+					require.ErrorContains(t, err, "invalid firewall CIDR")
+					assert.Empty(t, script)
+
+					// No SDK is configured: invalid input must return before any provider calls.
+					client := &NebiusClient{}
+					instance, err := client.CreateInstance(context.Background(), v1.CreateInstanceAttrs{
+						FirewallRules: firewall,
+					})
+					require.ErrorContains(t, err, "invalid firewall CIDR")
+					assert.Nil(t, instance)
+				})
 			}
 		})
 	}
