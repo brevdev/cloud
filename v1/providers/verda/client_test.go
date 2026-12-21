@@ -355,7 +355,7 @@ func TestInstanceLifecycle(t *testing.T) { //nolint:gocyclo,funlen // One fixtur
 		DiskSizeBytes: v1.NewBytes(100, v1.Gibibyte),
 		Tags: v1.Tags{
 			"dev-plane-stage":         "dev",
-			"dev-plane-x-cloudCredId": "tagged-credential",
+			"dev-plane-x-cloudCredId": "tagged_credential",
 		},
 	})
 	require.NoError(t, err)
@@ -552,12 +552,7 @@ func TestCreateInstanceRejectsAmbiguousDescription(t *testing.T) {
 			wantError: "verda instance stage must not contain underscores",
 		},
 		{
-			name:      "credential tag",
-			tags:      v1.Tags{cloudCredIDTag: "credential_ref"},
-			wantError: "verda instance cloud credential reference ID must not contain underscores",
-		},
-		{
-			name:         "fallback credential reference",
+			name:         "client credential reference",
 			credentialID: "credential_ref",
 			wantError:    "verda instance cloud credential reference ID must not contain underscores",
 		},
