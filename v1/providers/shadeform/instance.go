@@ -1,6 +1,7 @@
 package v1
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	v1 "github.com/brevdev/cloud/v1"
 	openapi "github.com/brevdev/cloud/v1/providers/shadeform/gen/shadeform"
 	"github.com/google/uuid"
+	"golang.org/x/crypto/ssh"
 )
 
 const (
@@ -22,8 +24,11 @@ const (
 	instanceNameFormat       = "%v_%v"
 	instanceNameSeparator    = "_"
 	outOfStockErrorCode      = "OUT_OF_STOCK"
+	sshKeyNameInUseErrorCode = "ALREADY_IN_USE"
 	lifecycleStatusPreempted = "preempted"
 )
+
+var errSSHKeyNameInUse = errors.New("SSH key name is already in use")
 
 type DefaultErrorResponse struct {
 	ErrorCode string `json:"error_code"`
@@ -54,8 +59,8 @@ func (c *ShadeformClient) CreateInstance(ctx context.Context, attrs v1.CreateIns
 
 	if attrs.PublicKey != "" {
 		var err error
-		sshKeyID, err = c.addSSHKey(ctx, keyPairName, attrs.PublicKey)
-		if err != nil && !strings.Contains(err.Error(), "name must be unique") {
+		sshKeyID, err = c.ensureSSHKey(ctx, keyPairName, attrs.PublicKey)
+		if err != nil {
 			return nil, errors.WrapAndTrace(fmt.Errorf("failed to add SSH key: %w", err))
 		}
 	}
@@ -191,7 +196,13 @@ func (c *ShadeformClient) addSSHKey(ctx context.Context, keyPairName string, pub
 		defer func() { _ = httpResp.Body.Close() }()
 	}
 	if err != nil {
+		if httpResp == nil {
+			return "", errors.WrapAndTrace(fmt.Errorf("failed to add SSH Key: %w", err))
+		}
 		httpMessage, _ := io.ReadAll(httpResp.Body)
+		if isSSHKeyNameInUse(httpResp.StatusCode, httpMessage) {
+			return "", errors.WrapAndTrace(fmt.Errorf("%w: %s", errSSHKeyNameInUse, string(httpMessage)))
+		}
 		return "", errors.WrapAndTrace(fmt.Errorf("failed to add SSH Key: %w, %s", err, string(httpMessage)))
 	}
 
@@ -200,6 +211,69 @@ func (c *ShadeformClient) addSSHKey(ctx context.Context, keyPairName string, pub
 	}
 
 	return resp.Id, nil
+}
+
+// ensureSSHKey adds publicKey under name, or reuses the key already saved under that name.
+// Every region a launch tries calls CreateInstance with the same name, so a region tried
+// after a failed one finds the key that the failed region saved.
+func (c *ShadeformClient) ensureSSHKey(ctx context.Context, name string, publicKey string) (string, error) {
+	id, err := c.addSSHKey(ctx, name, publicKey)
+	if err == nil || !errors.Is(err, errSSHKeyNameInUse) {
+		return id, err
+	}
+
+	c.logger.Debug(ctx, "SSH key name already in use, reusing existing key", v1.LogField("keyPairName", name))
+	return c.findSSHKeyID(ctx, name, publicKey)
+}
+
+// findSSHKeyID returns the ID of the SSH key saved under name, if it holds publicKey.
+func (c *ShadeformClient) findSSHKeyID(ctx context.Context, name string, publicKey string) (string, error) {
+	authCtx := c.makeAuthContext(ctx)
+
+	resp, httpResp, err := c.client.DefaultAPI.SshKeys(authCtx).Execute()
+	if httpResp != nil && httpResp.Body != nil {
+		defer func() { _ = httpResp.Body.Close() }()
+	}
+	if err != nil {
+		return "", errors.WrapAndTrace(fmt.Errorf("failed to list SSH keys: %w", err))
+	}
+	if resp == nil {
+		return "", errors.WrapAndTrace(errors.New("no SSH keys returned from list request"))
+	}
+
+	for _, key := range resp.SshKeys {
+		if key.Name != name {
+			continue
+		}
+		if !sameSSHPublicKey(key.PublicKey, publicKey) {
+			return "", errors.WrapAndTrace(fmt.Errorf("SSH key %q already exists with a different public key", name))
+		}
+		return key.Id, nil
+	}
+	return "", errors.WrapAndTrace(fmt.Errorf("SSH key %q already exists but is not in the SSH key list", name))
+}
+
+// isSSHKeyNameInUse reports whether a failed add SSH key response means the name is already taken.
+func isSSHKeyNameInUse(statusCode int, body []byte) bool {
+	// The wording the earlier check matched on; kept so that response is still handled.
+	if strings.Contains(string(body), "name must be unique") {
+		return true
+	}
+	if statusCode != http.StatusConflict {
+		return false
+	}
+	var errorResponse DefaultErrorResponse
+	return json.Unmarshal(body, &errorResponse) == nil && errorResponse.ErrorCode == sshKeyNameInUseErrorCode
+}
+
+// sameSSHPublicKey compares two OpenSSH public keys, ignoring comments and whitespace.
+func sameSSHPublicKey(a string, b string) bool {
+	keyA, _, _, _, errA := ssh.ParseAuthorizedKey([]byte(a))
+	keyB, _, _, _, errB := ssh.ParseAuthorizedKey([]byte(b))
+	if errA != nil || errB != nil {
+		return strings.TrimSpace(a) == strings.TrimSpace(b)
+	}
+	return bytes.Equal(keyA.Marshal(), keyB.Marshal())
 }
 
 func (c *ShadeformClient) GetInstance(ctx context.Context, instanceID v1.CloudProviderInstanceID) (*v1.Instance, error) {

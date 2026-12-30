@@ -206,6 +206,31 @@ func TestOutOfStockError(t *testing.T) {
 	require.True(t, errors.Is(err, v1.ErrInsufficientResources), "Error must be ErrInsufficientResources")
 }
 
+func TestOutOfStockErrorOnFallbackRegion(t *testing.T) {
+	checkSkip(t)
+	apiKey := getAPIKey()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+	t.Cleanup(cancel)
+
+	client := NewShadeformClient("validation-test", apiKey)
+	client.WithConfiguration(Configuration{})
+
+	// Every region a launch tries uses the same RefID, so the second attempt
+	// finds the SSH key the first attempt saved before running out of stock.
+	attrs := v1.CreateInstanceAttrs{
+		RefID:        uuid.New().String(),
+		InstanceType: "datacrunch_H200x8",
+		Location:     "abc123", // Put a region that is not valid
+		PublicKey:    ssh.GetTestPublicKey(),
+		Name:         "test_name",
+	}
+	for attempt := 1; attempt <= 2; attempt++ {
+		_, err := client.CreateInstance(ctx, attrs)
+		require.ErrorIs(t, err, v1.ErrInsufficientResources, "attempt %d", attempt)
+	}
+}
+
 func checkSkip(t *testing.T) {
 	apiKey := getAPIKey()
 	isValidationTest := os.Getenv("VALIDATION_TEST")
